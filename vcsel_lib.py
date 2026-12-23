@@ -5,7 +5,7 @@ VCSEL simulation utilities.
 
 Provides a VCSEL class that encapsulates physical parameters, nondimensional
 scaling, the nondimensional rate equations (with delay and optional noise),
-integration routines (trapezoidal predictor-corrector with Euler-Maruyama noise),
+integration routines (trapezoidal and ABM4 with optional Euler-Maruyama noise),
 utilities to generate histories and compute equilibria, and small helpers
 (cosine ramp, order parameter, invert scaling).
 
@@ -262,6 +262,9 @@ class VCSEL:
         nd['Tmax'] = Tmax / tau_p
         nd['steps'] = steps
         nd['delay_steps'] = delay_steps
+        for key in ('integration_scheme', 'delay_interp'):
+            if key in phys:
+                nd[key] = phys[key]
         nd['N_lasers'] = phys.get('N_lasers', 2)
 
 
@@ -647,9 +650,12 @@ class VCSEL:
         integration_scheme=None,
         return_final_history=False,
         progress_callback=None,
+        *,
+        abm4_backend="auto",
+        large_array=None,
     ):
         """
-        Integrate the nondimensional DDE system with a trapezoidal predictor-corrector.
+        Integrate the nondimensional DDE system with trapezoidal or ABM4 stepping.
 
         Parameters
         ----------
@@ -672,6 +678,13 @@ class VCSEL:
             path, and "ABM4" for a fourth-order Adams-Bashforth predictor plus
             Adams-Moulton corrector. If None, reads nd["integration_scheme"]
             and falls back to "trapezoid".
+        abm4_backend : {"auto", "compiled", "reference"}
+            ABM4 automatically uses the Numba kernel for compatible
+            systems. "compiled" requires that kernel, while "reference"
+            requests the original NumPy solver for numerical comparisons.
+        large_array : bool or None
+            Use batched delayed fields in compiled ABM4. Defaults to True for
+            arrays of at least 30 lasers. Time-varying matrices use direct sums.
         return_final_history : bool
             If True, return a fourth value containing the final full-resolution
             `2*tau` history, even when `save_every > 1`.
@@ -689,7 +702,7 @@ class VCSEL:
             keep estimated output size below this cap.
           - `show_output_size_message` (bool): print the estimated-output
             message when `max_output_gb` increases `save_every` (default True).
-          - `delay_interp` (None, "linear", or "cubic"): delayed-state
+          - `delay_interp` (None, "linear", "cubic", or ABM4 "lagrange4"): delayed-state
             interpolation mode.
           - `noise_substeps` (int): number of Euler-Maruyama substeps per
             coarse deterministic step.
@@ -813,13 +826,56 @@ class VCSEL:
             raise ValueError("history too short for configured delay_steps")
 
         use_stream = save_every > 1
-        if use_stream and integration_scheme_key == "abm4":
-            # ABM4 can run in streaming mode because the ring buffer stores the
-            # full-resolution delayed state history. Only the returned output is
-            # downsampled by save_every.
-            pass
+        if delay_interp == "lagrange4" and (integration_scheme_key != "abm4" or delay_steps < 4):
+            raise ValueError("lagrange4 requires ABM4 and at least four steps per delay")
+        def smooth_abm4(freqs):
+            if freqs is None or not smooth_freqs:
+                return freqs
+            window = min(freqs.shape[-1], max(1, round(delay_steps * smooth_window_delays / save_every)))
+            if window <= 1:
+                return freqs
+            kernel = np.ones(window) / window
+            pad = window // 2
+            smoothed = np.empty_like(freqs)
+            for i in range(n_cases):
+                for j in range(N_lasers):
+                    series = np.pad(freqs[i, j], (pad, pad), mode="edge")
+                    smoothed[i, j] = np.convolve(series, kernel, mode="valid")[:freqs.shape[-1]]
+                    smoothed[i, j, -pad:] = smoothed[i, j, -pad-1]
+            return smoothed
+
+        if abm4_backend not in ("auto", "reference", "compiled"):
+            raise ValueError("abm4_backend must be auto, reference or compiled")
+        if integration_scheme_key == "abm4" and abm4_backend != "reference":
+            # Custom equations, callbacks and memory-saving projections require
+            # the general solver. Never retry a failed numerical integration.
+            backend = None
+            if (progress_callback is None and store_freqs and output_state_indices is None
+                    and getattr(self.f_nd, "__func__", None) is VCSEL.f_nd
+                    and self._intrinsic_phase_gain is VCSEL._intrinsic_phase_gain):
+                try:
+                    import _vcsel_abm4 as backend
+                except ImportError:
+                    if abm4_backend == "compiled":
+                        raise
+            if backend is not None and backend.supports(nd, history, max_iter):
+                final = np.empty(history.shape, dtype=float) if return_final_history else None
+                t_dim, states, raw = backend.solve_nd(
+                    nd, history, max_iter=max_iter, every=save_every, progress=progress,
+                    message=message, large_array=N_lasers >= 30 if large_array is None else large_array,
+                    final_history=final)
+                if use_stream and output_dtype is not None:
+                    raw = raw.astype(output_dtype, copy=False)
+                result = (t_dim, output_state_series(states), smooth_abm4(raw))
+                return (*result, final) if return_final_history else result
+            if abm4_backend == "compiled":
+                raise ValueError("Unsupported configuration for compiled ABM4")
+        elif abm4_backend == "compiled":
+            raise ValueError("Compiled ABM4 requires integration_scheme='ABM4'")
+
         if use_stream:
-            buffer_len = 2 * delay_steps + 1
+            # A fractional double delay may need two additional older samples.
+            buffer_len = 2 * delay_steps + (3 if delay_interp == "lagrange4" else 1)
             y_buf = np.zeros((n_cases, 3 * N_lasers, buffer_len))
             freqs_buf = (
                 np.zeros((n_cases, N_lasers, buffer_len))
@@ -954,12 +1010,34 @@ class VCSEL:
                     "Use a smaller dt so 2*tau contains at least four steps."
                 )
 
+            zero_noise = noise_mode == "scalar" and noise_arr == 0
+            reuse_endpoint = noise_mode == "none" or zero_noise
+
             def state_at(state_idx):
                 if use_stream:
                     return y_buf[:, :, state_idx % buffer_len]
                 return y[:, :, state_idx]
 
+            if delay_interp == "lagrange4":
+                def stencil(lag):
+                    # Evaluate at -u on nodes -2, -1, 0, 1 relative to stage-floor(lag).
+                    k = int(np.floor(lag))
+                    u = lag - k
+                    return (k, (u-1)*u*(u+1)/6, (2-u)*u*(u+1)/2,
+                            (2-u)*(1-u)*(1+u)/2, -(2-u)*(1-u)*u/6)
+
+                lag1 = stencil(nd["tau"] / dt)
+                lag2 = stencil(2 * nd["tau"] / dt)
+
+                def interpolated(stage, data):
+                    k, a, b, c, d = data
+                    j = stage - k
+                    return (a * state_at(max(0, j-2)) + b * state_at(max(0, j-1))
+                            + c * state_at(max(0, j)) + d * state_at(max(0, j+1)))
+
             def delay_states_at(stage_idx):
+                if delay_interp == "lagrange4":
+                    return interpolated(stage_idx, lag1), interpolated(stage_idx, lag2)
                 if delay_interp in ("linear", "cubic"):
                     idx_hi = max(stage_idx - k0, 0)
                     idx_lo = max(stage_idx - k0 - 1, 0)
@@ -1051,7 +1129,7 @@ class VCSEL:
                         nd,
                     )[:, :3*N_lasers]
 
-                    for _ in range(max_iter):
+                    for correction in range(max_iter):
                         y_new[:] = y_n
                         y_new += (dt / 24.0) * (
                             9.0 * f_guess
@@ -1059,6 +1137,10 @@ class VCSEL:
                             - 5.0 * f_nm1
                             + f_nm2
                         )
+                        # No further corrector needs a new guess on the final pass.
+                        if correction + 1 == max_iter:
+                            y_guess[:] = y_new
+                            break
                         delta_iter = np.max(np.abs(y_new - y_guess))
                         y_guess[:] = y_new
                         if delta_iter < 1e-10:
@@ -1087,8 +1169,13 @@ class VCSEL:
                         freqs[:, :, n + 1] = f_endpoint[:, phi_idx]
 
                     # Euler-Maruyama noise (optionally substepped)
-                    if noise_mode == "none":
+                    unchanged = reuse_endpoint
+                    if reuse_endpoint:
                         y_next = y_c
+                        # Scalar zero still applies the photon floor, unlike None.
+                        if zero_noise and np.any(y_next[:, S_idx] < 1e-11):
+                            y_next[:, S_idx] = np.maximum(y_next[:, S_idx], 1e-11)
+                            unchanged = False
                     else:
                         if noise_mode == "scalar":
                             na = noise_arr
@@ -1122,7 +1209,7 @@ class VCSEL:
                                 f_keep.append(output_freq_copy(f_endpoint[:, phi_idx]))
                     else:
                         y[:, :, n + 1] = y_next
-                    f_next = rhs_at(n + 1, y_next)
+                    f_next = f_endpoint if unchanged else rhs_at(n + 1, y_next)
                     f_nm3, f_nm2, f_nm1, f_n = f_nm2, f_nm1, f_n, f_next
 
                     if progress:
@@ -1143,47 +1230,9 @@ class VCSEL:
                 t_dim = keep_idx * dt * nd['tau_p']
                 final_history = final_history_from_buffer()
 
-                window = (
-                    max(1, round(delay_steps * smooth_window_delays / save_every))
-                    if store_freqs
-                    else 1
-                )
-                if store_freqs:
-                    window = min(window, freqs_out.shape[2])
-                if store_freqs and smooth_freqs and window > 1:
-                    kernel = np.ones(window) / window
-                    pad = window // 2
-                    freqs_sm = np.empty_like(freqs_out)
-                    for i in range(n_cases):
-                        for j in range(N_lasers):
-                            series = freqs_out[i, j, :]
-                            if pad > 0:
-                                series = np.pad(series, (pad, pad), mode="edge")
-                            smoothed = np.convolve(series, kernel, mode="valid")
-                            freqs_sm[i, j, :] = smoothed[:freqs_out.shape[2]]
-                            if pad > 0:
-                                freqs_sm[i, j, -pad:] = freqs_sm[i, j, -pad - 1]
-                    freqs_out = freqs_sm
+                return maybe_return(t_dim, y_out, smooth_abm4(freqs_out), final_history)
 
-                return maybe_return(t_dim, y_out, freqs_out, final_history)
-
-            if store_freqs and smooth_freqs:
-                window = max(1, round(delay_steps * smooth_window_delays))
-                window = min(window, steps)
-                kernel = np.ones(window) / window
-                freqs_sm = np.empty_like(freqs)
-                pad = window // 2
-                for i in range(n_cases):
-                    for j in range(N_lasers):
-                        series = freqs[i, j, :]
-                        if pad > 0:
-                            series = np.pad(series, (pad, pad), mode="edge")
-                        smoothed = np.convolve(series, kernel, mode="valid")
-                        freqs_sm[i, j, :] = smoothed[:steps]
-                        if pad > 0:
-                            freqs_sm[i, j, -pad:] = freqs_sm[i, j, -pad - 1]
-                freqs = freqs_sm
-
+            freqs = smooth_abm4(freqs)
             t_dim = np.arange(steps) * dt * nd['tau_p']
             final_history = (
                 y[:, :, -min(2 * delay_steps, steps):].copy()
@@ -1314,18 +1363,25 @@ class VCSEL:
                 y_guess[:] = y_n
                 y_guess += dt * f_n
 
-                # fixed-point iteration
-                for _ in range(max_iter):
-
-                    f_guess = self.f_nd(y_guess, y_tau, y_2tau, n + 1, phi_p, nd)[:, :3*N_lasers]
+                # Each trajectory must make its own convergence decision.
+                # Freeze converged cases (including their endpoint derivative)
+                # so adding a different case cannot change this trajectory.
+                active_cases = np.ones(n_cases, dtype=bool)
+                for iteration in range(max_iter):
+                    evaluated = self.f_nd(y_guess, y_tau, y_2tau, n + 1, phi_p, nd)[:, :3*N_lasers]
+                    if iteration == 0:
+                        f_guess = evaluated.copy()
+                    else:
+                        np.copyto(f_guess, evaluated, where=active_cases[:, None])
 
                     y_new[:] = y_n
                     y_new += dt * ((1.0 - theta) * f_n + theta * f_guess)
-
-                    if np.max(np.abs(y_new - y_guess)) < 1e-10:
+                    converged = np.max(np.abs(y_new - y_guess), axis=1) < 1e-10
+                    update_cases = active_cases & ~converged
+                    np.copyto(y_guess, y_new, where=update_cases[:, None])
+                    active_cases &= ~converged
+                    if not np.any(active_cases):
                         break
-
-                    y_guess[:] = y_new
 
                 y_c = y_guess
 

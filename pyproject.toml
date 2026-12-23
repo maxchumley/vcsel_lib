@@ -12,6 +12,7 @@ readme = "README.md"
 license = { text = "MIT" }
 dependencies = [
     "numpy>=1.24",
+    "numba>=0.58",
     "sympy>=1.12",
     "matplotlib>=3.7",
     "networkx>=3.0",
@@ -33,7 +34,7 @@ dev = [
 ]
 
 [tool.setuptools]
-py-modules = ["vcsel_lib"]
+py-modules = ["vcsel_lib", "_vcsel_abm4"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

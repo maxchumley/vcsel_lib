@@ -2,11 +2,8 @@
 # Time series plotting for a VCSEL model
 
 import numpy as np
-from vcsel_lib import VCSEL
 import matplotlib.pyplot as plt
 from matplotlib import rc
-from itertools import combinations
-from IPython.display import clear_output
 from scipy.constants import hbar, c
 from pathlib import Path
 # Make the repositorys ``examples`` package available to scripts and notebooks.
@@ -25,6 +22,8 @@ if _repo_root is None:
         "Could not locate the vcsel_lib repository root containing examples/_paths.py."
     )
 sys.path.insert(0, str(_repo_root))
+from vcsel_lib import VCSEL
+
 for _module_name in tuple(sys.modules):
     if _module_name == "examples" or _module_name.startswith("examples."):
         del sys.modules[_module_name]
@@ -61,14 +60,14 @@ lam = 910e-9
 self_feedback = 0.0
 coupling = 1.0
 
-N_lasers = 3
+N_lasers = 300
 coupling_scheme = 'CUSTOM'
 detuning = 1.0 # detuning (GHz)
 delta = detuning * 2 * np.pi * 1e9
 delta_dist = delta / 2 * np.linspace(-1, 1, N_lasers)
 
-dt = 1 * tau_p
-Tmax = 2.0e-7
+dt = .1 * tau_p
+Tmax = 5.0e-7
 kappa_c_final = 10e9
 noise_amplitude = 0.0
 n_iterations = 1
@@ -84,13 +83,17 @@ steps = int(np.round(Tmax / dt)) + 1
 time_arr = np.arange(steps, dtype=float) * dt
 Tmax = time_arr[-1]
 delay_steps = int(tau / dt)
-kappa_c = kappa_c_final
+# Budget about 96 MB for stored float64 states and frequencies combined.
+# This stride only changes saved output, never the integration timestep.
+max_saved_samples = max(1, 3_000_000 // (N_lasers * n_iterations))
+save_every = (steps + max_saved_samples - 1) // max_saved_samples
 
 noise_start = 1.0
 
-kappa_arr = VCSEL.build_coupling_matrix(
-    time_arr=time_arr,
-    kappa_initial=0.0,
+# Build the normalized topology once. Every link shares the same ramp.
+kappa_matrix = VCSEL.build_coupling_matrix(
+    time_arr=np.array([0.0]),
+    kappa_initial=kappa_c_final,
     kappa_final=kappa_c_final,
     N_lasers=N_lasers,
     ramp_start=5.0,
@@ -98,7 +101,8 @@ kappa_arr = VCSEL.build_coupling_matrix(
     tau=tau,
     scheme=coupling_scheme,
     aMAT=aMAT,
-)
+)[0]
+kappa_ramp = VCSEL.cosine_ramp(time_arr, t_start=5.0*tau, rise_10_90=ramp_shape_tau*tau)
 
 phys = {
     'tau_p': tau_p,
@@ -108,7 +112,7 @@ phys = {
     'N_bar': N0 + 1/(g0*tau_p),
     's': s,
     'beta': beta,
-    'kappa_c_mat': kappa_arr,
+    'kappa_c_mat': kappa_matrix,
     'phi_p_mat': np.ones(shape=(n_iterations,N_lasers,N_lasers))*phi_p_vals[:,None,None],
     'I': I,
     'q': q,
@@ -121,7 +125,7 @@ phys = {
     'Tmax': Tmax,
     'tau': tau,
     'N_lasers': N_lasers,
-    'save_every': 1,
+    'save_every': save_every,
 }
 
 kappa_max = 20e9
@@ -129,7 +133,7 @@ kappa_max = 20e9
 vcsel = VCSEL(phys)
 nd = vcsel.scale_params()
 
-nd['N_lasers'] = N_lasers
+nd['kappa_ramp'] = kappa_ramp
 
 
 def noise_ramp(t):
@@ -140,12 +144,15 @@ def noise_ramp(t):
         kappa_initial=0.0,
         kappa_final=noise_amplitude,
     )[0]
-nd['noise_amplitude'] = noise_ramp
 
-# nd['kappa'] = nd['kappa'][-1]
+
+# Keep scalar zero from scale_params so ABM4 can use the deterministic kernel.
+if noise_amplitude != 0:
+    nd['noise_amplitude'] = noise_ramp
+
 history, freq_hist, eq, _ = vcsel.generate_history(nd, shape='FR', n_cases=n_iterations)
 
-t, y, freqs = vcsel.integrate(history, nd=nd, progress=True, max_iter=1, smooth_freqs=smooth_freqs)
+t, y, freqs = vcsel.integrate(history, nd=nd, progress=True, max_iter=1, smooth_freqs=smooth_freqs, integration_scheme='ABM4')
 
 # ----------------- INITIALIZATION -----------------
 N_lasers = y.shape[1] // 3
@@ -161,81 +168,32 @@ else:
     freq_hist_plot = freq_hist
 hist_len = min(freq_hist_plot.shape[2], dphi_all.shape[2])
 dphi_all[:, :, :hist_len] = freq_hist_plot[:, :, :hist_len]
-delay_steps_saved = max(1, int(round(delay_steps / save_every)))
 
-# Calculate means and stds along axis 0
-dphi_mean = np.mean(dphi_all, axis=0)
-dphi_std = np.std(dphi_all, axis=0)
-S_mean = np.mean(S_all, axis=0)
-S_std = np.std(S_all, axis=0)
-pairs = list(combinations(range(N_lasers), 2))
-wrapped_delta_phi_pairs = []
-# for i, j in pairs:
-#     wrapped_delta_phi = np.angle(np.exp(1j * (phi_all[:, j, :] - phi_all[:, i, :])))
-for i in range(1,N_lasers):
-    wrapped_delta_phi = np.angle(np.exp(1j * (phi_all[:, i, :] - phi_all[:, 0, :])))
-    wrapped_delta_phi_pairs.append(wrapped_delta_phi)
-wrapped_delta_phi_pairs = np.asarray(wrapped_delta_phi_pairs)
-
-
-# Output power only (total field), using existing simulation arrays `t` and `y`.
-
-if "t" not in globals() or "y" not in globals():
-    raise RuntimeError("Run the simulation/integration cell first so `t` and `y` exist.")
-
-S_all = y[:, 1::3, :]      # (n_cases, N_lasers, steps)
-phi_all = y[:, 2::3, :]    # (n_cases, N_lasers, steps)
-
-intensity_to_mW = 1e3 * hbar * omega0 / (g0 * tau_n * tau_p)
-
-# Total coherent field power per case
-E_all = np.sqrt(S_all) * np.exp(1j * phi_all)
-P_tot_cases_mW = np.abs(np.sum(E_all, axis=1))**2 * intensity_to_mW
-
-P_tot_mean_mW = np.mean(P_tot_cases_mW, axis=0)
-P_tot_std_mW = np.std(P_tot_cases_mW, axis=0)
-
-time_plot = t * 1e6
 show_uncertainty = noise_amplitude > 0
+dphi_mean = dphi_all[0] if n_iterations == 1 else dphi_all.mean(axis=0)
+S_mean = S_all[0] if n_iterations == 1 else S_all.mean(axis=0)
+if show_uncertainty:
+    dphi_std = dphi_all.std(axis=0)
+    S_std = S_all.std(axis=0)
+
+# Sum one laser at a time to avoid storing a complex field for every trace.
+E_tot_cases = np.zeros((n_iterations, len(t)), dtype=complex)
+for i in range(N_lasers):
+    E_tot_cases += np.sqrt(S_all[:, i]) * np.exp(1j * phi_all[:, i])
+
 plot_dir = BASICS_RESULTS_DIR
 plot_dir.mkdir(parents=True, exist_ok=True)
 
-# fig, ax = plt.subplots(figsize=(10, 5), dpi=200)
-# ax.plot(time_plot, P_tot_mean_mW, color="g", linewidth=2.5, label=r"$P_{\rm tot}$")
-# if show_uncertainty:
-#     ax.fill_between(
-#         time_plot,
-#         P_tot_mean_mW - P_tot_std_mW,
-#         P_tot_mean_mW + P_tot_std_mW,
-#         color="g",
-#         alpha=0.3,
-#     )
-
-# ax.set_xlabel(r"Time ($\mu$s)", fontsize=24)
-# ax.set_ylabel("Output Power (mW)", fontsize=24)
-# ax.tick_params(axis='both', which='major', labelsize=20)
-# ax.grid(True, alpha=0.25)
-# ax.legend(fontsize=16)
-# plt.tight_layout()
-# total_power_plot_path = plot_dir / "simple_example_total_power.png"
-# fig.savefig(total_power_plot_path, bbox_inches="tight")
-# plt.show()
-
-
-
 # ----------------- PLOTTING -----------------
-# clear_output(wait=True)
 fig, axs = plt.subplots(3, 1, figsize=(14, 14), dpi=200, sharex=True)
 time_plot = t * 1e6
-subsample = 1
-show_uncertainty = noise_amplitude > 0
 
 # -------- 1) Phase derivatives (mean ± std) --------
 for i in range(N_lasers):
-    axs[0].plot(time_plot[::subsample], dphi_mean[i, ::subsample], linewidth=2, label=rf'$\dot{{\phi}}_{i+1}$')
+    axs[0].plot(time_plot, dphi_mean[i], linewidth=2, label=rf'$\dot{{\phi}}_{i+1}$')
     if show_uncertainty:
-        axs[0].fill_between(time_plot[::subsample], dphi_mean[i, ::subsample] - dphi_std[i, ::subsample],
-                            dphi_mean[i, ::subsample] + dphi_std[i, ::subsample], alpha=0.3)
+        axs[0].fill_between(time_plot, dphi_mean[i] - dphi_std[i],
+                            dphi_mean[i] + dphi_std[i], alpha=0.3)
 
 axs[0].set_xlabel(r'Time ($\mu s$)', fontsize=22)
 axs[0].set_ylabel(r'$\dot{\phi}$ (GHz)', fontsize=22)
@@ -254,11 +212,12 @@ axs[0].set_title(
 
 # -------- 2) Wrapped pairwise phase differences, all trajectories --------
 pair_colors = plt.get_cmap("tab10")(np.linspace(0.0, 1.0, max(N_lasers, 1)))
-for pair_index, (i, j) in enumerate(pairs[:N_lasers-1]):
+for j in range(1, N_lasers):
+    i, pair_index = 0, j - 1
     for case_index in range(n_iterations):
         axs[1].plot(
             time_plot,
-            wrapped_delta_phi_pairs[pair_index, case_index, :],
+            np.angle(np.exp(1j * (phi_all[case_index, j] - phi_all[case_index, i]))),
             color=pair_colors[pair_index],
             linewidth=0.6,
             alpha=1,
@@ -289,14 +248,12 @@ intensity_to_mW = 1e3 * hbar * omega0 / (g0 * tau_n * tau_p)
 
 for i in range(N_lasers):
     S_mean_mW = S_mean[i, :] * intensity_to_mW
-    S_std_mW = S_std[i, :] * intensity_to_mW
     axs[2].plot(time_plot, S_mean_mW, linewidth=2, label=f'$P_{i+1}$')
     if show_uncertainty:
+        S_std_mW = S_std[i, :] * intensity_to_mW
         axs[2].fill_between(time_plot, S_mean_mW - S_std_mW, S_mean_mW + S_std_mW, alpha=0.3)
 
 # Total field (mean plus min/max envelope)
-E_all_cases = np.sqrt(S_all) * (np.cos(phi_all) + 1j*np.sin(phi_all))
-E_tot_cases = np.sum(E_all_cases, axis=1)
 E_tot_power = np.abs(E_tot_cases)**2
 E_tot_mean = np.mean(E_tot_power, axis=0)
 E_tot_cases_mW = E_tot_power * intensity_to_mW
@@ -321,8 +278,8 @@ ax2 = axs[2].twinx()
 ax2.set_ylabel(r'Coupling Power ($\mu$W)', color='black', fontsize=20)
 ax2.tick_params(axis='y', labelcolor='black', labelsize=18)
 time_idx = np.round(t / (nd["dt"] * nd["tau_p"])).astype(int)
-time_idx = np.clip(time_idx, 0, kappa_arr.shape[0] - 1)
-kappa_plot = kappa_arr[time_idx, 0, 1]
+time_idx = np.clip(time_idx, 0, kappa_ramp.size - 1)
+kappa_plot = kappa_matrix[0, 1] * kappa_ramp[time_idx]
 P_c = hbar * omega0 * kappa_plot * nd['sbar'] / (g0 * tau_n)
 P_c_uW = P_c * 1e6
 ax2.plot(time_plot, P_c_uW, 'k--', alpha=0.5, linewidth=2)
