@@ -20,6 +20,12 @@
         "reason": "Use n+1 delayed histories for the second trapezoidal stage; original baseline hash retained above.",
         "verification": "tests/test_integrator_delayed_stages.py and RL API regression suite",
         "recorded_on": "2026-11-13"
+      },
+      {
+        "sha256": "bb1f4b4139870f26d98ff405e6bcd26eb0808e9fc97756adaeaa3e27e16b816f",
+        "reason": "Add compiled ABM4 dispatch, per-case trapezoidal convergence and the equilibrium history variable rename. The reference recipe uses one corrector pass.",
+        "verification": "Compared against 04abbfd with max_iter=1 for 3, 4 and 9 lasers at save strides 1 and 20. Trapezoidal outputs matched exactly and ABM4 maximum absolute difference was below 2e-18.",
+        "recorded_on": "2026-12-23"
       }
     ]
   },
