@@ -1688,12 +1688,12 @@ class VCSEL:
             freq_hist = np.zeros((n_cases_out, N_lasers, length))
             t_arr = np.arange(length) * nd["dt"]
 
-            for k, root in enumerate(results):
-                omega = root[-1]
-                phase_diff = np.concatenate([[0.0], root[2 * N_lasers:(3 * N_lasers - 1)]])[:N_lasers]
+            for k, equilibrium in enumerate(results):
+                omega = equilibrium[-1]
+                phase_diff = np.concatenate([[0.0], equilibrium[2 * N_lasers:(3 * N_lasers - 1)]])[:N_lasers]
 
-                hist[k, 0::3, :] = root[0::2][:N_lasers].reshape(-1, 1)
-                hist[k, 1::3, :] = root[1::2][:N_lasers].reshape(-1, 1)
+                hist[k, 0::3, :] = equilibrium[0::2][:N_lasers].reshape(-1, 1)
+                hist[k, 1::3, :] = equilibrium[1::2][:N_lasers].reshape(-1, 1)
                 hist[k, 2::3, :] = omega * t_arr
                 hist[k, 2::3, :] += phase_diff.reshape(-1, 1)
                 freq_hist[k, :, :] = omega / (2 * np.pi * 1e9 * nd["tau_p"])
